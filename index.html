@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8">
+<title>แบบจำลองระบบนำทางอาคาร 18 (ไฟฟ้า) - RMUTI</title>
+<style>
+  body { font-family: 'Sarabun', sans-serif; margin: 0; padding: 20px; background: #eef2f5; display: flex; gap: 20px; }
+  .sidebar { width: 340px; background: #fff; padding: 20px; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); height: fit-content; }
+  h2 { margin-top: 0; font-size: 20px; color: #1a365d; border-bottom: 2px solid #edf2f7; padding-bottom: 10px; }
+  label { display: block; margin-top: 12px; font-weight: bold; font-size: 14px; color: #2d3748; }
+  select, button { width: 100%; padding: 10px; margin-top: 5px; border-radius: 6px; border: 1px solid #cbd5e0; font-size: 14px; box-sizing: border-box; }
+  button { font-weight: bold; border: none; cursor: pointer; transition: 0.2s; }
+  .btn-wifi { background: #38a169; color: white; margin-top: 10px; }
+  .btn-wifi:hover { background: #2f855a; }
+  .btn-route { background: #2b6cb0; color: white; margin-top: 12px; }
+  .btn-route:hover { background: #2c5282; }
+  .btn-walk { background: #d69e2e; color: white; margin-top: 8px; display: none; }
+  .btn-walk:hover { background: #b7791f; }
+  .floor-btns { display: flex; gap: 5px; margin-top: 8px; }
+  .floor-btns button { margin-top: 0; background: #edf2f7; color: #2d3748; }
+  .floor-btns button.active { background: #3182ce; color: white; }
+  #route-info { margin-top: 15px; padding: 12px; background: #f7fafc; border-left: 4px solid #3182ce; font-size: 13px; line-height: 1.6; border-radius: 0 6px 6px 0; }
+  #wifi-status { font-size: 12px; color: #2f855a; margin-top: 6px; background: #f0fff4; padding: 6px 10px; border-radius: 5px; display: none; }
+  
+  #map-wrapper { position: relative; border: 2px solid #2d3748; background: #fff; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 12px rgba(0,0,0,0.15); }
+  #map-img { display: block; width: 600px; height: auto; }
+  #route-canvas { position: absolute; top: 0; left: 0; pointer-events: none; }
+</style>
+</head>
+<body>
+
+<div class="sidebar">
+  <h2>ระบบนำทางอาคาร 18 (ไฟฟ้า)</h2>
+  
+  <!-- ส่วนจำลองการระบุตำแหน่งด้วย Wi-Fi k-NN -->
+  <button class="btn-wifi" onclick="simulateWifiKNN()">📡 จำลองสแกน Wi-Fi หาตำแหน่ง (k-NN)</button>
+  <div id="wifi-status"></div>
+
+  <label>จุดเริ่มต้น (ตำแหน่งปัจจุบัน):</label>
+  <select id="start-select" onchange="updateStartPin()"></select>
+
+  <label>ห้อง / จุดหมายปลายทาง:</label>
+  <select id="end-select"></select>
+
+  <button class="btn-route" onclick="findRoute()">🗺️ ค้นหาเส้นทาง (Dijkstra)</button>
+  <button id="btn-walk" class="btn-walk" onclick="startWalkSimulation()">🚶 จำลองการเดินตามเส้นทาง</button>
+
+  <label>เลือกดูแผนผังชั้น:</label>
+  <div class="floor-btns">
+    <button id="btn-f1" class="active" onclick="switchFloor(1)">ชั้น 1</button>
+    <button id="btn-f2" onclick="switchFloor(2)">ชั้น 2</button>
+    <button id="btn-f3" class="active" onclick="switchFloor(3)">ชั้น 3</button>
+    <button id="btn-f4" onclick="switchFloor(4)">ชั้น 4</button>
+  </div>
+
+  <div id="route-info">กดปุ่ม <b>"จำลองสแกน Wi-Fi"</b> หรือเลือกจุดเริ่มต้นและปลายทางเพื่อเริ่มนำทาง</div>
+</div>
+
+<div id="map-wrapper">
+  <img id="map-img" src="floor1.jpg" onload="syncCanvas()">
+  <canvas id="route-canvas"></canvas>
+</div>
+
+<script>
+  let nodes = [];
+  let edges = [];
+  let currentFloor = 1;
+  let currentPath = [];
+  let walkerPos = null; // ตำแหน่งตัวละครขณะจำลองเดิน
+  let walkInterval = null;
+
+  async function init() {
+    try {
+      const [nodesRes, edgesRes] = await Promise.all([
+        fetch('nodes.json'),
+        fetch('edges.json')
+      ]);
+      nodes = await nodesRes.json();
+      edges = await edgesRes.json();
+      populateDropdowns();
+      switchFloor(1);
+      updateStartPin();
+    } catch (err) {
+      alert("ไม่สามารถโหลดไฟล์ nodes.json หรือ edges.json ได้ (กรุณารันผ่าน Live Server)");
+    }
+  }
+
+  function populateDropdowns() {
+    const startSel = document.getElementById('start-select');
+    const endSel = document.getElementById('end-select');
+    nodes.forEach(n => {
+      startSel.add(new Option(`ชั้น ${n.floor} - ${n.name}`, n.id));
+      endSel.add(new Option(`ชั้น ${n.floor} - ${n.name}`, n.id));
+    });
+    // ตั้งค่าปลายทางเริ่มต้นให้ต่างจากต้นทาง
+    if (endSel.options.length > 5) endSel.selectedIndex = 5;
+  }
+
+  // จำลองการทำงานของ k-NN เมื่อสแกน Wi-Fi
+  function simulateWifiKNN() {
+    stopWalk();
+    const statusBox = document.getElementById('wifi-status');
+    statusBox.style.display = 'block';
+    statusBox.innerHTML = '⏳ กำลังสแกนค่า RSSI จาก Access Point รอบตัว...';
+
+    setTimeout(() => {
+      // สุ่มเลือกจุดโหนด 1 จุดเสมือน k-NN ทายผลสำเร็จ
+      const randomNode = nodes[Math.floor(Math.random() * nodes.length)];
+      document.getElementById('start-select').value = randomNode.id;
+      currentPath = [];
+      document.getElementById('btn-walk').style.display = 'none';
+      
+      statusBox.innerHTML = `✅ <b>k-NN ระบุตำแหน่งสำเร็จ:</b> ชั้น ${randomNode.floor} (${randomNode.name})<br><small>ค่าความคลาดเคลื่อนจำลอง: ±1.5 เมตร (k=3)</small>`;
+      switchFloor(randomNode.floor);
+      drawRoute();
+    }, 600);
+  }
+
+  function updateStartPin() {
+    stopWalk();
+    const startId = document.getElementById('start-select').value;
+    const startNode = nodes.find(n => n.id === startId);
+    if (startNode) {
+      switchFloor(startNode.floor);
+      drawRoute();
+    }
+  }
+
+  function dijkstra(startId, endId) {
+    const distances = {};
+    const previous = {};
+    const unvisited = new Set();
+
+    nodes.forEach(n => {
+      distances[n.id] = Infinity;
+      previous[n.id] = null;
+      unvisited.add(n.id);
+    });
+    distances[startId] = 0;
+
+    while (unvisited.size > 0) {
+      let currId = null;
+      unvisited.forEach(id => {
+        if (currId === null || distances[id] < distances[currId]) currId = id;
+      });
+      if (currId === endId || distances[currId] === Infinity) break;
+      unvisited.delete(currId);
+
+      edges.forEach(edge => {
+        const u = edge.from || edge.source;
+        const v = edge.to || edge.target;
+        const w = parseFloat(edge.weight || edge.distance || 1);
+        let neighbor = (u === currId && unvisited.has(v)) ? v : (v === currId && unvisited.has(u)) ? u : null;
+
+        if (neighbor) {
+          const alt = distances[currId] + w;
+          if (alt < distances[neighbor]) {
+            distances[neighbor] = alt;
+            previous[neighbor] = currId;
+          }
+        }
+      });
+    }
+
+    const path = [];
+    let curr = endId;
+    while (curr) {
+      path.unshift(nodes.find(n => n.id === curr));
+      curr = previous[curr];
+    }
+    return { path: path[0]?.id === startId ? path : [], distance: distances[endId] };
+  }
+
+  function findRoute() {
+    stopWalk();
+    const startId = document.getElementById('start-select').value;
+    const endId = document.getElementById('end-select').value;
+    const result = dijkstra(startId, endId);
+
+    if (result.path.length === 0) {
+      document.getElementById('route-info').innerHTML = "<b style='color:red;'>ไม่พบเส้นทางเชื่อมต่อ!</b>";
+      currentPath = [];
+      document.getElementById('btn-walk').style.display = 'none';
+      drawRoute();
+      return;
+    }
+
+    currentPath = result.path;
+    const floorsInvolved = [...new Set(currentPath.map(n => n.floor))];
+    let stepsHtml = `<b>ระยะทางรวม:</b> ประมาณ ${result.distance.toFixed(1)} เมตร<br>`;
+    stepsHtml += `<b>เส้นทางผ่าน:</b> ชั้น ${floorsInvolved.join(' → ชั้น ')}<br>`;
+    stepsHtml += `<small>ลำดับจุด: ${currentPath.map(n => n.name).join(' → ')}</small>`;
+    
+    document.getElementById('route-info').innerHTML = stepsHtml;
+    document.getElementById('btn-walk').style.display = 'block';
+    switchFloor(currentPath[0].floor);
+  }
+
+  // จำลองตัวละครเดินทีละจุดตามเส้นทาง
+  function startWalkSimulation() {
+    if (currentPath.length < 2) return;
+    stopWalk();
+    let stepIndex = 0;
+    walkerPos = { ...currentPath[0] };
+    switchFloor(walkerPos.floor);
+
+    walkInterval = setInterval(() => {
+      stepIndex++;
+      if (stepIndex >= currentPath.length) {
+        stopWalk();
+        document.getElementById('route-info').innerHTML += `<br><b style="color:#38a169;">🎉 ถึงจุดหมายปลายทางแล้ว!</b>`;
+        return;
+      }
+      walkerPos = { ...currentPath[stepIndex] };
+      if (walkerPos.floor !== currentFloor) {
+        switchFloor(walkerPos.floor); // เปลี่ยนรูปชั้นอัตโนมัติเมื่อขึ้น-ลงบันได
+      } else {
+        drawRoute();
+      }
+    }, 900); // ขยับทุกๆ 0.9 วินาที
+  }
+
+  function stopWalk() {
+    if (walkInterval) clearInterval(walkInterval);
+    walkInterval = null;
+    walkerPos = null;
+  }
+
+  function switchFloor(floor) {
+    currentFloor = floor;
+    document.getElementById('map-img').src = `floor${floor}.jpg`;
+    document.querySelectorAll('.floor-btns button').forEach((b, idx) => {
+      b.classList.toggle('active', idx + 1 === floor);
+    });
+  }
+
+  function syncCanvas() {
+    const img = document.getElementById('map-img');
+    const canvas = document.getElementById('route-canvas');
+    canvas.width = img.clientWidth;
+    canvas.height = img.clientHeight;
+    drawRoute();
+  }
+
+  function drawRoute() {
+    const canvas = document.getElementById('route-canvas');
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    // วาดจุดเริ่มต้นที่เลือกไว้แม้ยังไม่กดค้นหาเส้นทาง
+    const startId = document.getElementById('start-select').value;
+    const startNode = nodes.find(n => n.id === startId);
+    if (startNode && startNode.floor === currentFloor && currentPath.length === 0) {
+      drawPin(ctx, startNode.x, startNode.y, '#38a169', 'คุณอยู่ที่นี่');
+    }
+
+    if (currentPath.length === 0) return;
+
+    // วาดเส้นนำทาง
+    ctx.strokeStyle = '#3182ce';
+    ctx.lineWidth = 4;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    for (let i = 0; i < currentPath.length - 1; i++) {
+      const a = currentPath[i];
+      const b = currentPath[i + 1];
+      if (a.floor === currentFloor && b.floor === currentFloor) {
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
+      }
+    }
+
+    const first = currentPath[0];
+    const last = currentPath[currentPath.length - 1];
+    if (first.floor === currentFloor) drawPin(ctx, first.x, first.y, '#38a169', 'เริ่ม');
+    if (last.floor === currentFloor) drawPin(ctx, last.x, last.y, '#e53e3e', 'ปลายทาง');
+
+    // วาดจุดตัวละครขณะกำลังเดินจำลอง
+    if (walkerPos && walkerPos.floor === currentFloor) {
+      ctx.fillStyle = 'rgba(214, 158, 46, 0.35)';
+      ctx.beginPath();
+      ctx.arc(walkerPos.x, walkerPos.y, 16, 0, Math.PI * 2);
+      ctx.fill();
+
+      drawPin(ctx, walkerPos.x, walkerPos.y, '#d69e2e', 'กำลังเดิน...');
+    }
+  }
+
+  function drawPin(ctx, x, y, color, text) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(x, y, 8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.fillStyle = '#1a202c';
+    ctx.font = 'bold 12px sans-serif';
+    ctx.fillText(text, x + 11, y + 4);
+  }
+
+  window.onload = init;
+</script>
+</body>
+</html>
